@@ -379,7 +379,7 @@ test "damaged packets" {
         const body = data.Part(2, data.Len())
         expect(readPublish(data.At(0) % 16, body, false).IsNone())
     }
-    var state = newState(false, limits {
+    var state = newState(configOf(1, false), limits {
         window = 5
         quality = 2
         isKeeping = true

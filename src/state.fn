@@ -1,8 +1,11 @@
 package mqtt
 
+import keeper
 import octets
 import std.concurrent
 import std.text
+import std.time
+import stream
 import vec
 
 // What the client tells its reader.
@@ -63,27 +66,23 @@ struct flight {
     reply Option<Sender<answer>>
 }
 
-// An answer for somebody who waits.
-@concurrent.Transferable()
-struct due {
-    reply Sender<answer>
-    answer answer
-}
-
 // What the server allows.
 struct limits {
     window u64
     quality u64
     isKeeping bool
     largest u64
-    // Holds the longest silence in nanoseconds, or 0 for any.
+    // Holds the longest silence in seconds, or 0 for any.
     keepAlive u64
 }
 
 // All that outlives a connection.
 @concurrent.Transferable()
-struct state {
+struct state implements keeper.Talk<job, Event, answer, welcome> {
+    config Config
     isOld bool
+    // Tells that another client has taken the session.
+    isTaken bool
     limits limits
     lastId u64
     flights vec.Vec<flight>
@@ -93,18 +92,125 @@ struct state {
     // Holds the numbers of messages that came and must not come twice.
     seen vec.Vec<u64>
     events vec.Vec<Event>
-    // Counts the events that the reader has not taken yet.
-    held usize
-    // Holds news about the connection that found no room.
-    owed Option<Event>
     // Holds answers to give, and those to give when all is written.
-    ready vec.Vec<due>
-    written vec.Vec<due>
+    ready vec.Vec<keeper.Due<answer>>
+    written vec.Vec<keeper.Due<answer>>
+
+    fn Connect(self) Task<Result<keeper.Fresh<welcome>, String>> {
+        spawn reconnect(self.config.Copy())
+    }
+
+    // Goes on after a lost connection: what has no answer is sent again.
+    fn Resume(&self, $word welcome, &out octets.Octets) Event {
+        const welcome { isKept limits client } = word
+        self.config.Client = client
+        self.limits = limits
+        const flights = replace self.flights with vec.New<flight>()
+        if !isKept {
+            self.seen = vec.New<u64>()
+        }
+        var left = flights
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            self.sendAgain($next, isKept, &out)
+        }
+        if !isKept {
+            self.subscribeAgain()
+        }
+        self.startLater(&out)
+        .Back(isKept = isKept)
+    }
+
+    fn Read(
+        &self,
+        &line stream.Stream,
+        room usize,
+        &out octets.Octets
+    ) Option<String> {
+        while self.events.Len() < room {
+            const found = takePacket(&line, self.config.Largest)
+            match found {
+                Nothing: {
+                    break
+                }
+                Wrong: {
+                    return .Some(Reason(.Protocol))
+                }
+                TooLarge: {
+                    return .Some(Reason(refused(149, "")))
+                }
+                Packet(packet): {
+                    const reason = self.enter($packet, &out)
+                    match reason {
+                        Some(why): {
+                            return .Some(Reason(why))
+                        }
+                        None: {}
+                    }
+                }
+            }
+        }
+        self.startLater(&out)
+        .None
+    }
+
+    // Starts a job, or keeps it when too many are on their way.
+    fn Start(&self, $job job, &out octets.Octets) void {
+        self.start($job, &out)
+    }
+
+    fn Ask(&self, &out octets.Octets) void {
+        out.Add(emptyPacket(192))
+    }
+
+    fn Event(&self) Option<Event> {
+        self.events.Remove(0)
+    }
+
+    fn Answer(&self) Option<keeper.Due<answer>> {
+        self.ready.Remove(0)
+    }
+
+    fn Written(&self, fault Option<stream.Error>) void {
+        const written = replace self.written with vec.New<keeper.Due<answer>>()
+        var left = written
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                return
+            }
+            const keeper.Due { Reply Answer } = next
+            self.ready.Push(dueTo($Reply, orFault($Answer, fault)))
+        }
+    }
+
+    // Two clients with the same name would take the session from each other
+    // for ever, so the older one gives up.
+    fn Lost(&self, loss keeper.Loss) keeper.Verdict<Event> {
+        const event = Event.Lost(reason = keeper.Reason(loss))
+        keeper.Verdict<Event> { Event = event IsLast = self.isTaken }
+    }
+
+    fn Leave(&self, &out octets.Octets) void {
+        out.Add(emptyPacket(224))
+    }
+
+    fn Terms(self) keeper.Terms {
+        keeper.Terms {
+            Silence = time.Seconds(self.limits.keepAlive)
+            Patience = self.config.Timeout
+            Room = usize.From(roomOf())
+        }
+    }
 }
 
-fn newState(isOld bool, limits limits) state {
+
+fn newState(config Config, limits limits) state {
     state {
-        isOld = isOld
+        config = config.Copy()
+        isOld = config.IsOld
+        isTaken = false
         limits = limits
         lastId = 0
         flights = vec.New<flight>()
@@ -112,10 +218,20 @@ fn newState(isOld bool, limits limits) state {
         filters = vec.New<filter>()
         seen = vec.New<u64>()
         events = vec.New<Event>()
-        held = 0
-        owed = .None
-        ready = vec.New<due>()
-        written = vec.New<due>()
+        ready = vec.New<keeper.Due<answer>>()
+        written = vec.New<keeper.Due<answer>>()
+    }
+}
+
+fn dueTo($reply Sender<answer>, $answer answer) keeper.Due<answer> {
+    keeper.Due<answer> { Reply = reply Answer = answer }
+}
+
+// Returns an answer, or why it could not be written.
+fn orFault($answer answer, fault Option<stream.Error>) answer {
+    match fault {
+        Some(reason): failure(.Network(reason = stream.CopyError(reason)))
+        None: answer
     }
 }
 
@@ -136,29 +252,6 @@ fn success(value u64) answer {
 }
 
 methods state {
-    fn hasRoom(self) bool {
-        self.held + self.events.Len() < usize.From(roomOf())
-    }
-
-    // Tells news about the connection. Two places stay free, so that they
-    // never keep the client from reading.
-    fn tell(&self, $event Event) void {
-        const isFull = self.held + self.events.Len() + 2 >= usize.From(roomOf())
-        if isFull {
-            self.owed = .Some(event)
-            return
-        }
-        self.events.Push($event)
-    }
-
-    fn tellOwed(&self) void {
-        const before = replace self.owed with .None
-        match before {
-            Some(event): self.tell($event)
-            None: {}
-        }
-    }
-
     fn place(self, id u64) Option<usize> {
         var out Option<usize> = .None
         self.flights.Each(fn(at usize, one flight) void capture(&out, id) {
@@ -244,12 +337,12 @@ methods state {
         const reason = self.refusal(message, packet.Len())
         if reason != "" {
             const answer = failure(.Unusable(reason = reason))
-            self.ready.Push(due { reply = reply answer = answer })
+            self.ready.Push(dueTo($reply, $answer))
             return
         }
         if isFree {
             out.Add(packet)
-            self.written.Push(due { reply = reply answer = success(0) })
+            self.written.Push(dueTo($reply, success(0)))
             return
         }
         self.launch(id, .Publish, $packet, noFilter(), $reply, &out)
@@ -280,7 +373,10 @@ methods state {
         const packet { kind flags body } = packet
         if kind == .Pong return .None
         if kind == .Publish return self.enterPublish(flags, body, &out)
-        if kind == .Disconnect && !self.isOld return goodbyeOf(body)
+        if kind == .Disconnect && !self.isOld {
+            self.isTaken = !body.IsEmpty() && body.At(0) == 142
+            return goodbyeOf(body)
+        }
         const hasList = kind == .Subscribed || kind == .Unsubscribed
         const found = readVerdict(body, self.isOld, hasList) else {
             return .Some(.Protocol)
@@ -389,7 +485,7 @@ methods state {
         const sender = reply else {
             if !isGood {
                 self.forgetFilter(filter.name)
-                self.tell(.Dropped(filter = text.Copy(filter.name)))
+                self.events.Push(.Dropped(filter = text.Copy(filter.name)))
             }
             return
         }
@@ -397,7 +493,7 @@ methods state {
         if !isGood {
             answer = failure(refused(verdict.code, verdict.reason))
         }
-        self.ready.Push(due { reply = sender answer = answer })
+        self.ready.Push(dueTo($sender, $answer))
     }
 
     fn forgetFilter(&self, name String) void {
@@ -410,27 +506,6 @@ methods state {
             }
         )
         self.filters = kept
-    }
-
-    // Goes on after a lost connection: what has no answer is sent again.
-    fn resume(&self, isKept bool, limits limits, &out octets.Octets) void {
-        self.limits = limits
-        const flights = replace self.flights with vec.New<flight>()
-        if !isKept {
-            self.seen = vec.New<u64>()
-        }
-        var left = flights
-        while !left.IsEmpty() {
-            const next = left.Remove(0) else {
-                return
-            }
-            self.sendAgain($next, isKept, &out)
-        }
-        if !isKept {
-            self.subscribeAgain()
-        }
-        self.startLater(&out)
-        self.tell(.Back(isKept = isKept))
     }
 
     fn sendAgain(&self, $flight flight, isKept bool, &out octets.Octets) void {

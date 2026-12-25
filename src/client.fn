@@ -1,10 +1,10 @@
 package mqtt
 
+import keeper
 import octets
 import std.concurrent
 import std.text
 import stream
-import valve
 
 // Asks things from several tasks, which share the connection.
 @concurrent.Transferable()
@@ -92,20 +92,14 @@ struct Client {
 
 // The tasks behind a client.
 struct Running {
-    main Task<void>
-    passing Task<void>
+    inner own keeper.Running
 
     // Waits until the client has said goodbye to the server. It does so when
     // all handles are gone and nobody waits for an answer.
     fn Wait($self) Task<void> {
-        const Running { main passing } = self
-        spawn waitBoth($main, $passing)
+        const Running { inner } = self
+        inner.Wait()
     }
-}
-
-task waitBoth($main Task<void>, $passing Task<void>) void {
-    $main.wait()
-    discard passing
 }
 
 // Connects to a server. Later on the client connects again by itself.
@@ -125,24 +119,50 @@ task open($config Config) Result<Client, Error> {
     const start = entered else reason {
         return .Err(reason)
     }
-    const gate = valve.New<Event>(usize.From(roomOf()))
-    const valve.Valve { Room Into Taken Out Passing } = gate
-    const Channel { sender receiver } = channel<job>(16)
-    const ends = ends { jobs = receiver into = Into taken = Taken }
+    const entered { line welcome } = start
+    const welcome { isKept limits client } = welcome
+    var known = config
+    known.Client = client
+    const state = newState(known, limits)
+    const kept = keeper.Keep<state, job, Event, answer, welcome>(
+        $state,
+        $line,
+        octets.New()
+    )
+    const keeper.Kept { Jobs Events Running } = kept
     .Ok(Client {
-        Handle = Handle { jobs = sender }
-        Events = Out
-        Running = own Running {
-            main = spawn run($config, $start, $ends)
-            passing = Passing
-        }
+        Handle = Handle { jobs = Jobs }
+        Events = Events
+        Running = own Running { inner = Running }
     })
+}
+
+task reconnect(
+    $config Config
+) Result<keeper.Fresh<welcome>, String> {
+    const entering = spawn enter($config)
+    const entered = $entering.wait()
+    match entered {
+        Ok(start): .Ok(freshOf($start))
+        Err(reason): .Err(Reason(reason))
+    }
+}
+
+fn freshOf($start entered) keeper.Fresh<welcome> {
+    const entered { line welcome } = start
+    keeper.Fresh<welcome> { Line = line Word = welcome }
 }
 
 // A connection that the server has accepted.
 @concurrent.Transferable()
 struct entered {
     line own stream.Stream
+    welcome welcome
+}
+
+// What the server has said when it accepted a connection.
+@concurrent.Transferable()
+struct welcome {
     isKept bool
     limits limits
     // Holds the name of the client, which the server may have chosen.
@@ -223,14 +243,16 @@ fn welcomeOf(
     const most u64 = 256
     .Ok(entered {
         line = line
-        isKept = flags % 2 == 1
-        limits = limits {
-            window = least(known.window, most)
-            quality = known.quality
-            isKeeping = known.isKeeping
-            largest = known.largest
-            keepAlive = seconds * 1000000000
+        welcome = welcome {
+            isKept = flags % 2 == 1
+            limits = limits {
+                window = most if known.window > most else known.window
+                quality = known.quality
+                isKeeping = known.isKeeping
+                largest = known.largest
+                keepAlive = seconds
+            }
+            client = client
         }
-        client = client
     })
 }
