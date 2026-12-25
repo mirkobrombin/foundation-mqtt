@@ -1,0 +1,81 @@
+package mqtt
+
+import std.text
+import stream
+
+// What the server says when it refuses something.
+struct Refusal {
+    // Holds the number, as in MQTT 5: 128 and more.
+    Code u64
+    // Says it in words.
+    Message String
+}
+
+// Why something was not done.
+enum Error {
+    // The server has refused it.
+    Refused(refusal Refusal)
+    // The connection could not be made, or was lost.
+    Network(reason stream.Error)
+    // The server speaks something else.
+    Protocol
+    // It cannot be asked so. Holds what is wrong.
+    Unusable(reason String)
+    // The client has ended.
+    Gone
+}
+
+// Tells why something was not done, for people.
+fn Reason(error Error) String {
+    match error {
+        Refused(refusal): text.Copy(refusal.Message)
+        Network(reason): stream.Reason(reason)
+        Protocol: "the server speaks something else"
+        Unusable(reason): text.Copy(reason)
+        Gone: "the client has ended"
+    }
+}
+
+fn refused(code u64, words String) Error {
+    var message = messageOf(code)
+    if words != "" {
+        message = message + ": " + words
+    }
+    .Refused(refusal = Refusal { Code = code Message = message })
+}
+
+fn messageOf(code u64) String {
+    const known = [
+        "unspecified error", "malformed packet", "protocol error",
+        "the server does not take it", "unsupported version of the protocol",
+        "the name of the client is not valid", "bad user name or password",
+        "not authorized", "the server is unavailable", "the server is busy",
+        "the client is banned", "the server is shutting down",
+        "bad way to log in", "the client was silent for too long",
+        "another client has taken the session", "bad topic filter",
+        "bad topic name", "the packet identifier is in use",
+        "the packet identifier is not known", "too many messages at once",
+        "bad topic alias", "the packet is too large",
+        "too many messages in a short time", "a quota is used up",
+        "ended by the administrator", "bad payload format",
+        "the server keeps no messages",
+        "the server does not know this quality", "use another server",
+        "the server has moved", "there are no shared subscriptions here",
+        "too many connections in a short time",
+        "the longest time for a connection is over",
+        "there are no subscription identifiers here",
+        "there are no wildcards here"
+    ]
+    if code < 128 || code > 162 return "unknown error"
+    text.Copy(known[usize.From(code - 128)])
+}
+
+// Turns a code of MQTT 3.1.1 for a refused connection into one of MQTT 5.
+fn newerCode(code u64) u64 {
+    if code == 1 return 132
+    if code == 2 return 133
+    if code == 3 return 136
+    if code == 4 return 134
+    if code == 5 return 135
+    128
+}

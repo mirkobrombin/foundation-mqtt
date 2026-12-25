@@ -1,0 +1,392 @@
+package mqtt
+
+import fakeserver
+import octets
+import std.time
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn hex(words String) octets.Octets {
+    const out = octets.FromHex(words) else {
+        panic("no bytes")
+    }
+    out
+}
+
+fn configOf(port u64, isOld bool) Config {
+    var out = At("127.0.0.1")
+    out.Port = port
+    out.IsOld = isOld
+    out.Client = "me"
+    out.Timeout = time.Seconds(5)
+    out
+}
+
+// Lets the client in, and says whether the session was kept.
+fn welcome(&script fakeserver.Script, isOld bool, words String) void {
+    script.Expect(connectPacket(configOf(1, isOld)))
+    script.Send(hex(words))
+}
+
+fn expectHex(&script fakeserver.Script, words String) void {
+    script.Expect(hex(words))
+}
+
+fn opened(config Config) Client {
+    const opening = Open(config)
+    const out = $opening.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn endOf($doing Task<Result<void, Error>>) String {
+    match $doing.wait() {
+        Ok: ""
+        Err(reason): Reason(reason)
+    }
+}
+
+fn message(topic String, quality Quality) Message {
+    var out = NewMessage(topic, octets.FromText("x"))
+    out.Quality = quality
+    out
+}
+
+// Tells the next events in one line.
+task collect($events Receiver<Event>, count usize) String {
+    var out = ""
+    var left = count
+    while left > 0 {
+        const received = events.receive()
+        const event = received else {
+            return out + "end"
+        }
+        out += lineOf(event) + "; "
+        left -= 1
+    }
+    out
+}
+
+struct read {
+    events Receiver<Event>
+    line String
+}
+
+task collectSome($events Receiver<Event>, count usize) read {
+    var out = ""
+    var left = count
+    while left > 0 {
+        const received = events.receive()
+        const event = received else {
+            break
+        }
+        out += lineOf(event) + "; "
+        left -= 1
+    }
+    read { events = events line = out }
+}
+
+fn lineOf(event Event) String {
+    match event {
+        Arrived(message): message.Topic + "=" + textOf(message.Data)
+        Lost(reason): "lost: " + reason
+        Back(isKept): backWord(isKept)
+        Dropped(filter): "dropped " + filter
+    }
+}
+
+fn backWord(isKept bool) String {
+    if isKept return "back, kept"
+    "back"
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return "?"
+    }
+    out
+}
+
+test "filters" {
+    const good = [
+        "a/b a/b", "a/+/c a/b/c", "# a/b", "a/# a", "a/# a/b/c", "+/+ /x",
+        "/+ /x", "$SYS/# $SYS/x", "$share/g/a/+ a/b", "+ a", "a/+ a/"
+    ]
+    const bad = [
+        "a/b a/c", "a/+ a", "+ a/b", "# $SYS/x", "+/x $SYS/x", "a a/b",
+        "a/b a", "$share/g a", "a/b/# a", "+ /x"
+    ]
+    for line in good {
+        expect(fitsLine(line))
+    }
+    for line in bad {
+        expect(!fitsLine(line))
+    }
+}
+
+fn fitsLine(line String) bool {
+    const data = octets.FromText(line)
+    const gap = data.Find(32, 0) else {
+        return false
+    }
+    const filter = textOf(data.Part(0, gap))
+    Fits(filter, textOf(data.Part(gap + 1, data.Len())))
+}
+
+test "names are checked" {
+    expect(topicFault("a/b") == "" && topicFault("") != "")
+    expect(topicFault("a/#") != "" && topicFault("+") != "")
+    const good = ["#", "a/#", "+", "a/+/b", "/", "a//b"]
+    for one in good {
+        expect(filterFault(one) == "")
+    }
+    const bad = ["", "a#", "#/a", "a/b+", "a/#/b"]
+    for one in bad {
+        expect(filterFault(one) != "")
+    }
+}
+
+test "connecting" {
+    const older = connectPacket(configOf(1, true))
+    expect(older.Hex() == "100e00044d5154540402003c00026d65")
+    const plain = connectPacket(configOf(1, false))
+    const start = "101700044d5154540502003c08" + "210040" + "2701000000"
+    expect(plain.Hex() == start + "00026d65")
+    var config = configOf(1, false)
+    config.User = "u"
+    config.Password = "p"
+    config.Keep = time.Milliseconds(1500)
+    config.KeepAlive = time.Seconds(100000)
+    var will = message("w", .AtLeastOnce)
+    will.IsRetained = true
+    config.Will = .Some(will)
+    const full = connectPacket(config)
+    const middle = "05ecffff0d" + "1100000002" + "210040" + "2701000000"
+    const rest = "00026d65" + "00" + "000177" + "000178" + "000175" + "000170"
+    expect(full.Hex() == "102900044d515454" + middle + rest)
+    config.Client = ""
+    expect(config.fault() != "")
+    expect(FromAddress("http://a").IsNone())
+    const secure = FromAddress("mqtts://u:p%20q@b.example") else {
+        panic("no settings")
+    }
+    expect(secure.Port == 8883 && secure.Password == "p q")
+    const other = FromAddress("mqtt://b.example:99") else {
+        panic("no settings")
+    }
+    expect(other.Port == 99 && other.Secure.IsNone())
+}
+
+test "refused" {
+    var script = fakeserver.NewScript()
+    welcome(&script, false, "2009" + "0087" + "06" + "1f00036e6f74")
+    script.Leave()
+    welcome(&script, true, "20020004")
+    script.Leave()
+    welcome(&script, false, "20020001")
+    script.Leave()
+    welcome(&script, false, "3000")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const reasons = [
+        "not authorized: not", "bad user name or password",
+        "unsupported version of the protocol",
+        "the server speaks something else"
+    ]
+    var round usize = 0
+    while round < 4 {
+        const opening = Open(configOf(Port, round == 1))
+        match $opening.wait() {
+            Ok(client): expect(false)
+            Err(reason): expect(Reason(reason) == reasons[round])
+        }
+        round += 1
+    }
+    expect($Done.wait() == "")
+}
+
+test "publishing" {
+    var script = fakeserver.NewScript()
+    welcome(&script, false, "2003" + "000000")
+    expectHex(&script, "3005" + "000161" + "00" + "78")
+    expectHex(&script, "3207" + "000161" + "0001" + "00" + "78")
+    // Nobody has subscribed, which is no mistake.
+    script.Send(hex("40030001" + "10"))
+    expectHex(&script, "3407" + "000161" + "0002" + "00" + "78")
+    script.Send(hex("50020002"))
+    expectHex(&script, "62020002")
+    script.Send(hex("70020002"))
+    expectHex(&script, "3207" + "000161" + "0003" + "00" + "78")
+    script.Send(hex("40040003" + "9700"))
+    expectHex(&script, "3407" + "000161" + "0004" + "00" + "78")
+    script.Send(hex("50030004" + "87"))
+    const details = "0200000009" + "03000174" + "08000172" + "0900026b6b" +
+        "2600016e000176"
+    expectHex(&script, "311e" + "000161" + "19" + details + "78")
+    expectHex(&script, "e000")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, false))
+    const Client { Handle Events Running } = client
+    expect(endOf(Handle.Publish(message("a", .AtMostOnce))) == "")
+    expect(endOf(Handle.Publish(message("a", .AtLeastOnce))) == "")
+    expect(endOf(Handle.Publish(message("a", .ExactlyOnce))) == "")
+    const quota = endOf(Handle.Publish(message("a", .AtLeastOnce)))
+    expect(quota == "a quota is used up")
+    const denied = endOf(Handle.Publish(message("a", .ExactlyOnce)))
+    expect(denied == "not authorized")
+    var full = message("a", .AtMostOnce)
+    full.IsRetained = true
+    full.Type = "t"
+    full.ReplyTo = "r"
+    full.Key = octets.FromText("kk")
+    full.Expires = 9
+    full.Pairs.Push(Pair { Name = "n" Value = "v" })
+    expect(endOf(Handle.Publish(full)) == "")
+    expect(endOf(Handle.Publish(message("+", .AtMostOnce))) != "")
+    leaveHandle($Handle)
+    const closing = Running.Wait()
+    $closing.wait()
+    expect($Done.wait() == "")
+    discard Events
+}
+
+fn leaveHandle($handle Handle) void {
+    discard handle
+}
+
+test "what the server does not take" {
+    var script = fakeserver.NewScript()
+    // One message at once, none that must not be lost, none to keep, and none
+    // of more than 20 bytes.
+    const limits = "210001" + "2400" + "2500" + "2700000014"
+    welcome(&script, false, "200f" + "0000" + "0c" + limits)
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, false))
+    const quality = endOf(client.Handle.Publish(message("a", .AtLeastOnce)))
+    expect(quality == "the server does not know this quality")
+    var kept = message("a", .AtMostOnce)
+    kept.IsRetained = true
+    const keeping = endOf(client.Handle.Publish(kept))
+    expect(keeping == "the server keeps no messages")
+    const long = message("a/long/topic/that/is", .AtMostOnce)
+    const size = endOf(client.Handle.Publish(long))
+    expect(size == "the message is too large for the server")
+    expect($Done.wait() == "")
+}
+
+test "subscribing" {
+    var script = fakeserver.NewScript()
+    welcome(&script, false, "2003" + "000000")
+    expectHex(&script, "8207" + "0001" + "00" + "000161" + "02")
+    script.Send(hex("9004" + "0001" + "00" + "02"))
+    // The same message comes twice before it is released.
+    const twice = "3406" + "000161" + "0007" + "00"
+    script.Send(hex(twice))
+    expectHex(&script, "50020007")
+    script.Send(hex(twice))
+    expectHex(&script, "50020007")
+    script.Send(hex("62020007"))
+    expectHex(&script, "70020007")
+    script.Send(hex("3208" + "000161" + "0008" + "00" + "7879"))
+    expectHex(&script, "40020008")
+    expectHex(&script, "8207" + "0002" + "00" + "000162" + "01")
+    script.Send(hex("9004" + "0002" + "00" + "87"))
+    expectHex(&script, "a206" + "0003" + "00" + "000161")
+    script.Send(hex("b004" + "0003" + "00" + "00"))
+    // Another client takes the session.
+    script.Send(hex("e001" + "8e"))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, false))
+    const Client { Handle Events Running } = client
+    expect(endOf(Handle.Subscribe("a", .ExactlyOnce)) == "")
+    const beginning = spawn collectSome($Events, 2)
+    const some = $beginning.wait()
+    const read { events line } = some
+    expect(line == "a=; a=xy; ")
+    expect(endOf(Handle.Subscribe("b", .AtLeastOnce)) == "not authorized")
+    expect(endOf(Handle.Unsubscribe("a")) == "")
+    const taken = "lost: another client has taken the session; end"
+    const reading = spawn collect($events, 2)
+    expect($reading.wait() == taken)
+    const closing = Running.Wait()
+    $closing.wait()
+    expect($Done.wait() == "")
+}
+
+test "the connection comes back" {
+    const publish = "3206" + "000161" + "0002" + "78"
+    var script = fakeserver.NewScript()
+    welcome(&script, true, "20020000")
+    expectHex(&script, "8206" + "0001" + "000161" + "01")
+    script.Send(hex("9003" + "0001" + "01"))
+    expectHex(&script, publish)
+    script.Leave()
+    // The server has forgotten all, and does not give the subscription back.
+    welcome(&script, true, "20020000")
+    expectHex(&script, publish)
+    expectHex(&script, "8206" + "0003" + "000161" + "01")
+    script.Send(hex("9003" + "0003" + "80"))
+    script.Leave()
+    // This time it knows the session.
+    welcome(&script, true, "20020100")
+    expectHex(&script, "3a06" + "000161" + "0002" + "78")
+    script.Send(hex("40020002"))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, true))
+    const Client { Handle Events Running } = client
+    expect(endOf(Handle.Subscribe("a", .AtLeastOnce)) == "")
+    expect(endOf(Handle.Publish(message("a", .AtLeastOnce))) == "")
+    expect($Done.wait() == "")
+    const reading = spawn collect($Events, 5)
+    const lost = "lost: the connection has ended; "
+    const wanted = lost + "back; dropped a; " + lost + "back, kept; "
+    expect($reading.wait() == wanted)
+    discard Running
+}
+
+test "the server is asked whether it is there" {
+    var script = fakeserver.NewScript()
+    // The server wants something every second.
+    welcome(&script, false, "2006" + "000003" + "130001")
+    expectHex(&script, "c000")
+    script.Send(hex("d000"))
+    expectHex(&script, "c000")
+    // A packet that is too large ends the connection.
+    script.Send(hex("30ffffff7f"))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, false))
+    const Client { Handle Events Running } = client
+    const reading = spawn collect($Events, 1)
+    expect($reading.wait() == "lost: the packet is too large; ")
+    expect($Done.wait() == "")
+    discard Handle
+    discard Running
+}
+
+test "damaged packets" {
+    // No topic, a wildcard, no number, a bad property, and too few bytes.
+    const bad = [
+        "3003000000", "30050001230078", "320400016100", "30050001610299",
+        "3004000161"
+    ]
+    for one in bad {
+        const data = hex(one)
+        const body = data.Part(2, data.Len())
+        expect(readPublish(data.At(0) % 16, body, false).IsNone())
+    }
+    var state = newState(false, limits {
+        window = 5
+        quality = 2
+        isKeeping = true
+        largest = 100
+        keepAlive = 0
+    })
+    var out = octets.New()
+    const packet = packet { kind = .Other flags = 0 body = hex("0001") }
+    expect(state.enter($packet, &out).IsNone() && out.IsEmpty())
+}

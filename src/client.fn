@@ -1,0 +1,236 @@
+package mqtt
+
+import octets
+import std.concurrent
+import std.text
+import stream
+import valve
+
+// Asks things from several tasks, which share the connection.
+@concurrent.Transferable()
+struct Handle {
+    jobs Sender<job>
+
+    // Returns another handle to the same client, for another task.
+    fn Clone(self) Handle {
+        Handle { jobs = self.jobs.clone() }
+    }
+
+    // Publishes a message. It is done when the server has the message, or,
+    // for `AtMostOnce`, when it was sent. While the connection is lost it
+    // waits, so stop the task when the message is no use any more.
+    fn Publish(self, message Message) Task<Result<void, Error>> {
+        const fault = messageFault(message)
+        if fault != "" return spawn refuse($fault)
+        spawn ask(self.jobs.clone(), .Publish(message = message.Copy()))
+    }
+
+    // Subscribes to all topics that belong to a filter. `+` stands for one
+    // level of a topic, and a last `#` for all the rest. `quality` is the best
+    // one that messages may come with.
+    fn Subscribe(
+        self,
+        name String,
+        quality Quality
+    ) Task<Result<void, Error>> {
+        const fault = filterFault(name)
+        if fault != "" return spawn refuse($fault)
+        const wanted = filter { name = text.Copy(name) quality = quality }
+        spawn ask(self.jobs.clone(), .Subscribe(filter = wanted))
+    }
+
+    // Ends a subscription. Messages that are on their way still come.
+    fn Unsubscribe(self, name String) Task<Result<void, Error>> {
+        const fault = filterFault(name)
+        if fault != "" return spawn refuse($fault)
+        spawn ask(self.jobs.clone(), .Unsubscribe(name = text.Copy(name)))
+    }
+}
+
+fn messageFault(message Message) String {
+    const fault = topicFault(message.Topic)
+    if fault != "" return fault
+    if message.ReplyTo == "" return ""
+    topicFault(message.ReplyTo)
+}
+
+task refuse($reason String) Result<void, Error> {
+    .Err(.Unusable(reason = reason))
+}
+
+task ask($jobs Sender<job>, $wish wish) Result<void, Error> {
+    const Channel { sender receiver } = channel<answer>(1)
+    const sent = jobs.send(job { wish = wish reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    // The handle stays here until the answer comes, so that the client does
+    // not end before.
+    const received = receiver.receive()
+    discard jobs
+    const found = received else {
+        return .Err(.Gone)
+    }
+    const answer { result } = found
+    match result {
+        Ok(value): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+// Speaks to one server over one connection, and gets it back when it is lost.
+struct Client {
+    // Asks things. Give other tasks a clone of it.
+    Handle Handle
+    // Gives messages and news about the connection, in order. When nobody
+    // takes them the client stops reading, and the server has to wait.
+    // Dropping it ends the client.
+    Events Receiver<Event>
+    // Holds the tasks behind the client. Keep it as long as you need them.
+    Running own Running
+}
+
+// The tasks behind a client.
+struct Running {
+    main Task<void>
+    passing Task<void>
+
+    // Waits until the client has said goodbye to the server. It does so when
+    // all handles are gone and nobody waits for an answer.
+    fn Wait($self) Task<void> {
+        const Running { main passing } = self
+        spawn waitBoth($main, $passing)
+    }
+}
+
+task waitBoth($main Task<void>, $passing Task<void>) void {
+    $main.wait()
+    discard passing
+}
+
+// Connects to a server. Later on the client connects again by itself.
+fn Open(config Config) Task<Result<Client, Error>> {
+    const fault = config.fault()
+    if fault != "" return spawn refuseClient($fault)
+    spawn open(config.Copy())
+}
+
+task refuseClient($reason String) Result<Client, Error> {
+    .Err(.Unusable(reason = reason))
+}
+
+task open($config Config) Result<Client, Error> {
+    const entering = spawn enter(config.Copy())
+    const entered = $entering.wait()
+    const start = entered else reason {
+        return .Err(reason)
+    }
+    const gate = valve.New<Event>(usize.From(roomOf()))
+    const valve.Valve { Room Into Taken Out Passing } = gate
+    const Channel { sender receiver } = channel<job>(16)
+    const ends = ends { jobs = receiver into = Into taken = Taken }
+    .Ok(Client {
+        Handle = Handle { jobs = sender }
+        Events = Out
+        Running = own Running {
+            main = spawn run($config, $start, $ends)
+            passing = Passing
+        }
+    })
+}
+
+// A connection that the server has accepted.
+@concurrent.Transferable()
+struct entered {
+    line own stream.Stream
+    isKept bool
+    limits limits
+    // Holds the name of the client, which the server may have chosen.
+    client String
+}
+
+task enter($config Config) Result<entered, Error> {
+    const dialing = stream.Dial(config.target())
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(.Network(reason = reason))
+    }
+    const writing = line.Write(connectPacket(config))
+    const written = $writing.wait()
+    const asked = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var current = asked
+    while true {
+        const found = takePacket(&current, 65536)
+        match found {
+            Packet(packet): {
+                return welcomeOf($current, packet, config)
+            }
+            Nothing: {}
+            _: {
+                return .Err(.Protocol)
+            }
+        }
+        const reading = current.More()
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(.Network(reason = reason))
+        }
+        current = next
+    }
+    .Err(.Protocol)
+}
+
+fn welcomeOf(
+    $line own stream.Stream,
+    packet packet,
+    config Config
+) Result<entered, Error> {
+    if packet.kind != .Connected return .Err(.Protocol)
+    var from = octets.Read(packet.body.Copy())
+    const flags = from.Byte() else {
+        return .Err(.Protocol)
+    }
+    const code = from.Byte() else {
+        return .Err(.Protocol)
+    }
+    if config.IsOld && code != 0 return .Err(refused(newerCode(code), ""))
+    var known = noProperties()
+    if !config.IsOld && from.Left() > 0 {
+        const read = readProperties(&from) else {
+            return .Err(.Protocol)
+        }
+        known = read
+    }
+    if code != 0 {
+        // A server that knows only MQTT 3.1.1 says 1.
+        if code < 128 return .Err(refused(newerCode(code), ""))
+        return .Err(refused(code, known.reason))
+    }
+    if known.window == 0 return .Err(.Protocol)
+    var seconds = keepAliveOf(config)
+    match known.keepAlive {
+        Some(wanted): {
+            seconds = wanted
+        }
+        None: {}
+    }
+    var client = text.Copy(config.Client)
+    if known.assigned != "" {
+        client = text.Copy(known.assigned)
+    }
+    const most u64 = 256
+    .Ok(entered {
+        line = line
+        isKept = flags % 2 == 1
+        limits = limits {
+            window = least(known.window, most)
+            quality = known.quality
+            isKeeping = known.isKeeping
+            largest = known.largest
+            keepAlive = seconds * 1000000000
+        }
+        client = client
+    })
+}

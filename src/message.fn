@@ -1,0 +1,197 @@
+package mqtt
+
+import octets
+import std.text
+import vec
+
+// How hard both sides try to deliver a message.
+enum Quality {
+    // It may be lost.
+    AtMostOnce
+    // It may arrive twice.
+    AtLeastOnce
+    // It arrives once, as long as the session lives.
+    ExactlyOnce
+}
+
+fn qualityNumber(quality Quality) u64 {
+    match quality {
+        AtMostOnce: 0
+        AtLeastOnce: 1
+        ExactlyOnce: 2
+    }
+}
+
+fn qualityOf(number u64) Quality {
+    if number == 0 return .AtMostOnce
+    if number == 1 return .AtLeastOnce
+    .ExactlyOnce
+}
+
+// A name and a value that go along with a message.
+struct Pair {
+    // Holds the name. Several pairs may have the same one.
+    Name String
+    // Holds the value.
+    Value String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Pair {
+        Pair { Name = text.Copy(self.Name) Value = text.Copy(self.Value) }
+    }
+}
+
+// A message to or from the server. What follows after `IsRetained` needs
+// MQTT 5, and is left out with older servers.
+struct Message {
+    // Holds the topic, such as `house/kitchen/light`.
+    Topic String
+    // Holds the bytes.
+    Data octets.Octets
+    // Holds how hard to try.
+    Quality Quality
+    // Asks the server to keep the message for those who subscribe later, or
+    // tells that this one was kept.
+    IsRetained bool
+    // Holds the type of the contents, such as `application/json`, or nothing.
+    Type String
+    // Holds the topic for answers, or nothing.
+    ReplyTo String
+    // Holds bytes that tell which question an answer belongs to.
+    Key octets.Octets
+    // Holds after how many seconds nobody wants the message any more, or 0.
+    Expires u64
+    // Holds more names and values.
+    Pairs vec.Vec<Pair>
+
+    // Returns another one with the same contents.
+    fn Copy(self) Message {
+        Message {
+            Topic = text.Copy(self.Topic)
+            Data = self.Data.Copy()
+            Quality = self.Quality
+            IsRetained = self.IsRetained
+            Type = text.Copy(self.Type)
+            ReplyTo = text.Copy(self.ReplyTo)
+            Key = self.Key.Copy()
+            Expires = self.Expires
+            Pairs = copyPairs(self.Pairs)
+        }
+    }
+}
+
+fn copyPairs(from vec.Vec<Pair>) vec.Vec<Pair> {
+    var out = vec.New<Pair>()
+    from.Each(fn(at usize, one Pair) void capture(&out) {
+        out.Push(one.Copy())
+    })
+    out
+}
+
+// Makes a message that arrives at least once and is not kept. Its other fields
+// can be set afterwards.
+fn NewMessage(topic String, data octets.Octets) Message {
+    Message {
+        Topic = text.Copy(topic)
+        Data = data.Copy()
+        Quality = .AtLeastOnce
+        IsRetained = false
+        Type = ""
+        ReplyTo = ""
+        Key = octets.New()
+        Expires = 0
+        Pairs = vec.New<Pair>()
+    }
+}
+
+// Tells whether a topic belongs to a filter. `+` stands for one level and a
+// last `#` for all the rest. Useful to share what comes among several tasks.
+fn Fits(filter String, topic String) bool {
+    var pattern = octets.FromText(filter)
+    if startsWith(pattern, "$share/") {
+        // The name of the group belongs to the server.
+        const end = pattern.Find(47, 7) else {
+            return false
+        }
+        pattern = pattern.Part(end + 1, pattern.Len())
+    }
+    const name = octets.FromText(topic)
+    // Topics of the server itself must be asked for by name.
+    const isOwn = name.Len() > 0 && name.At(0) == 36
+    if isOwn && pattern.Len() > 0 && isWild(pattern.At(0)) return false
+    fits(pattern, name)
+}
+
+fn startsWith(data octets.Octets, start String) bool {
+    const size = usize.From(text.ByteLen(start))
+    if data.Len() < size return false
+    const first = data.Part(0, size)
+    first.Equal(octets.FromText(start))
+}
+
+fn isWild(byte u64) bool {
+    byte == 35 || byte == 43
+}
+
+fn fits(pattern octets.Octets, name octets.Octets) bool {
+    var left usize = 0
+    var right usize = 0
+    while left <= pattern.Len() {
+        const end = levelEnd(pattern, left)
+        const level = pattern.Part(left, end)
+        if isOne(level, 35) return true
+        if right > name.Len() return false
+        const stop = levelEnd(name, right)
+        if !isOne(level, 43) && !level.Equal(name.Part(right, stop)) {
+            return false
+        }
+        left = end + 1
+        right = stop + 1
+    }
+    right > name.Len()
+}
+
+fn isOne(level octets.Octets, byte u64) bool {
+    level.Len() == 1 && level.At(0) == byte
+}
+
+fn levelEnd(data octets.Octets, start usize) usize {
+    const out = data.Find(47, start) else {
+        return data.Len()
+    }
+    out
+}
+
+// Tells what is wrong with a topic to publish to, or nothing.
+fn topicFault(topic String) String {
+    const data = octets.FromText(topic)
+    if data.IsEmpty() return "there is no topic"
+    if data.Len() > 65535 return "the topic is too long"
+    if data.Find(35, 0).IsSome() || data.Find(43, 0).IsSome() {
+        return "a topic to publish to has no wildcards"
+    }
+    if data.Find(0, 0).IsSome() return "the topic holds a zero byte"
+    ""
+}
+
+// Tells what is wrong with a filter, or nothing.
+fn filterFault(filter String) String {
+    const data = octets.FromText(filter)
+    if data.IsEmpty() return "there is no filter"
+    if data.Len() > 65535 return "the filter is too long"
+    if data.Find(0, 0).IsSome() return "the filter holds a zero byte"
+    var at usize = 0
+    while at <= data.Len() {
+        const end = levelEnd(data, at)
+        const level = data.Part(at, end)
+        const isAny = level.Find(35, 0).IsSome()
+        if isAny && (level.Len() > 1 || end < data.Len()) {
+            return "`#` must be the whole last level"
+        }
+        if level.Find(43, 0).IsSome() && level.Len() > 1 {
+            return "`+` must be a whole level"
+        }
+        at = end + 1
+    }
+    ""
+}

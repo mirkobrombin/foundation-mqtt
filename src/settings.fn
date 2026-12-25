@@ -1,0 +1,147 @@
+package mqtt
+
+import std.text
+import std.time
+import stream
+import tls
+import uri
+
+// Where a server is, and how to speak to it.
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port, which is 1883, or 8883 with TLS.
+    Port u64
+    // Holds the TLS settings, or nothing for a connection without TLS.
+    Secure Option<tls.Config>
+    // Names this client. No other client may have the same name. With nothing
+    // the server finds a name.
+    Client String
+    // Holds the user, or nothing.
+    User String
+    // Holds the password, or nothing.
+    Password String
+    // Speaks MQTT 3.1.1 instead of MQTT 5.
+    IsOld bool
+    // Holds how long the server keeps the session after a lost connection,
+    // with what arrives in the meantime. Zero is for a session that ends with
+    // its connection. MQTT 3.1.1 knows only zero and without end.
+    Keep time.Duration
+    // Holds the longest silence, 60 seconds unless changed. When there is
+    // nothing to say, the client asks whether the server is still there. Zero
+    // is for never.
+    KeepAlive time.Duration
+    // Holds what the server publishes when this client is lost.
+    Will Option<Message>
+    // Holds the size of the largest message to take, 16 MiB unless changed.
+    Largest u64
+    // Holds how long to wait for a connection and for the answers of the
+    // server, 30 seconds unless changed.
+    Timeout time.Duration
+
+    // Returns another one with the same contents.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            Secure = copySecure(self.Secure)
+            Client = text.Copy(self.Client)
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            IsOld = self.IsOld
+            Keep = self.Keep
+            KeepAlive = self.KeepAlive
+            Will = copyWill(self.Will)
+            Largest = self.Largest
+            Timeout = self.Timeout
+        }
+    }
+
+    fn target(self) stream.Target {
+        var out = stream.To(self.Host, self.Port)
+        out.Secure = copySecure(self.Secure)
+        out.Timeout = self.Timeout
+        out
+    }
+
+    // Tells what is wrong with the settings, or nothing.
+    fn fault(self) String {
+        if self.Client == "" && self.Keep.Nanoseconds() > 0 {
+            return "a session that is kept needs a name for the client"
+        }
+        if self.IsOld && self.User == "" && self.Password != "" {
+            return "MQTT 3.1.1 has no password without a user"
+        }
+        willFault(self.Will)
+    }
+}
+
+fn willFault(will Option<Message>) String {
+    match will {
+        Some(held): messageFault(held)
+        None: ""
+    }
+}
+
+fn copySecure(config Option<tls.Config>) Option<tls.Config> {
+    match config {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+fn copyWill(will Option<Message>) Option<Message> {
+    match will {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+// Makes settings for a server without TLS.
+fn At(host String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 1883
+        Secure = .None
+        Client = ""
+        User = ""
+        Password = ""
+        IsOld = false
+        Keep = time.Seconds(0)
+        KeepAlive = time.Seconds(60)
+        Will = .None
+        Largest = 16777216
+        Timeout = time.Seconds(30)
+    }
+}
+
+// Makes settings for a server with TLS, whose certificate is checked.
+fn SecureAt(host String) Config {
+    var out = At(host)
+    out.Port = 8883
+    out.Secure = .Some(tls.To(host))
+    out
+}
+
+// Reads settings from an address, such as `mqtt://user:word@host:1883` or
+// `mqtts://host`.
+fn FromAddress(address String) Option<Config> {
+    const found = uri.Parse(address) else {
+        return .None
+    }
+    const isSecure = found.Scheme == "mqtts"
+    if !isSecure && found.Scheme != "mqtt" return .None
+    const host = found.Host()
+    if host == "" return .None
+    var out = At(host)
+    if isSecure {
+        out = SecureAt(host)
+    }
+    const port = found.Port() else {
+        return .None
+    }
+    out.Port = port
+    out.User = found.Name()
+    out.Password = found.Password()
+    .Some(out)
+}

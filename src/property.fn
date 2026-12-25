@@ -1,0 +1,259 @@
+package mqtt
+
+import octets
+import std.text
+import vec
+
+// What a packet of MQTT 5 says besides its fixed fields. Only what the client
+// uses is kept.
+struct properties {
+    expires u64
+    kind String
+    replyTo String
+    key octets.Octets
+    pairs vec.Vec<Pair>
+    assigned String
+    reason String
+    keepAlive Option<u64>
+    window u64
+    quality u64
+    isKeeping bool
+    largest u64
+}
+
+fn noProperties() properties {
+    properties {
+        expires = 0
+        kind = ""
+        replyTo = ""
+        key = octets.New()
+        pairs = vec.New<Pair>()
+        assigned = ""
+        reason = ""
+        keepAlive = .None
+        window = 65535
+        quality = 2
+        isKeeping = true
+        largest = 268435455
+    }
+}
+
+fn readText(&from octets.Reader) Option<String> {
+    const data = readData(&from) else {
+        return .None
+    }
+    data.Text()
+}
+
+fn readData(&from octets.Reader) Option<octets.Octets> {
+    const size = from.Big(2) else {
+        return .None
+    }
+    from.Take(usize.From(size))
+}
+
+fn readSize(&from octets.Reader) Option<u64> {
+    var out u64 = 0
+    var factor u64 = 1
+    var left = 4
+    while left > 0 {
+        const byte = from.Byte() else {
+            return .None
+        }
+        out += (byte % 128) * factor
+        if byte < 128 return .Some(out)
+        factor *= 128
+        left -= 1
+    }
+    .None
+}
+
+// Reads all properties, or returns nothing when they are damaged.
+fn readProperties(&from octets.Reader) Option<properties> {
+    const size = readSize(&from) else {
+        return .None
+    }
+    const data = from.Take(usize.From(size)) else {
+        return .None
+    }
+    var out = noProperties()
+    var inner = octets.Read($data)
+    while inner.Left() > 0 {
+        const id = inner.Byte() else {
+            return .None
+        }
+        if !out.read(id, &inner) return .None
+    }
+    .Some(out)
+}
+
+// Returns how many bytes a number takes, or 0 for other properties.
+fn widthOf(id u64) usize {
+    const isFlag = id == 1 || id == 23 || id == 25
+    if isFlag || id == 36 || id == 37 || (id >= 40 && id <= 42) return 1
+    if id == 19 || (id >= 33 && id <= 35) return 2
+    if id == 2 || id == 17 || id == 24 || id == 39 return 4
+    0
+}
+
+methods properties {
+    fn read(&self, id u64, &from octets.Reader) bool {
+        const width = widthOf(id)
+        if width > 0 {
+            const number = from.Big(width) else {
+                return false
+            }
+            self.enterNumber(id, number)
+            return true
+        }
+        if id == 11 return readSize(&from).IsSome()
+        if id == 38 return self.readPair(&from)
+        if id == 9 || id == 22 {
+            const data = readData(&from) else {
+                return false
+            }
+            self.key = data
+            return true
+        }
+        const words = readText(&from) else {
+            return false
+        }
+        self.enterText(id, $words)
+    }
+
+    fn enterNumber(&self, id u64, value u64) void {
+        if id == 2 {
+            self.expires = value
+        }
+        if id == 19 {
+            self.keepAlive = .Some(value)
+        }
+        if id == 33 {
+            self.window = value
+        }
+        if id == 36 {
+            self.quality = value
+        }
+        if id == 37 {
+            self.isKeeping = value != 0
+        }
+        if id == 39 {
+            self.largest = value
+        }
+    }
+
+    fn enterText(&self, id u64, $words String) bool {
+        if id == 3 {
+            self.kind = words
+            return true
+        }
+        if id == 8 {
+            self.replyTo = words
+            return true
+        }
+        if id == 18 {
+            self.assigned = words
+            return true
+        }
+        if id == 31 {
+            self.reason = words
+            return true
+        }
+        // Three others are allowed, but nobody needs them.
+        id == 21 || id == 26 || id == 28
+    }
+
+    fn readPair(&self, &from octets.Reader) bool {
+        const name = readText(&from) else {
+            return false
+        }
+        const value = readText(&from) else {
+            return false
+        }
+        self.pairs.Push(Pair { Name = name Value = value })
+        true
+    }
+}
+
+// Reads a message of the server, and its number if it has one.
+struct arrived {
+    message Message
+    id u64
+}
+
+fn readPublish(flags u64, body octets.Octets, isOld bool) Option<arrived> {
+    const number = (flags / 2) % 4
+    if number > 2 return .None
+    var from = octets.Read(body.Copy())
+    const topic = readText(&from) else {
+        return .None
+    }
+    if topicFault(topic) != "" return .None
+    var id u64 = 0
+    if number > 0 {
+        const read = from.Big(2) else {
+            return .None
+        }
+        if read == 0 return .None
+        id = read
+    }
+    var known = noProperties()
+    if !isOld {
+        const found = readProperties(&from) else {
+            return .None
+        }
+        known = found
+    }
+    const data = from.Take(from.Left()) else {
+        return .None
+    }
+    const message = Message {
+        Topic = topic
+        Data = data
+        Quality = qualityOf(number)
+        IsRetained = flags % 2 == 1
+        Type = text.Copy(known.kind)
+        ReplyTo = text.Copy(known.replyTo)
+        Key = known.key.Copy()
+        Expires = known.expires
+        Pairs = copyPairs(known.pairs)
+    }
+    .Some(arrived { message = message id = id })
+}
+
+// What an answer says: which packet it is for, and how it went.
+struct verdict {
+    id u64
+    code u64
+    reason String
+}
+
+fn readVerdict(body octets.Octets, isOld bool, hasList bool) Option<verdict> {
+    var from = octets.Read(body.Copy())
+    const id = from.Big(2) else {
+        return .None
+    }
+    var out = verdict { id = id code = 0 reason = "" }
+    if isOld || !hasList {
+        const code = from.Byte() else {
+            // Without a code all went well.
+            return .Some(out)
+        }
+        out.code = code
+        if from.Left() == 0 return .Some(out)
+        const known = readProperties(&from) else {
+            return .None
+        }
+        out.reason = text.Copy(known.reason)
+        return .Some(out)
+    }
+    const known = readProperties(&from) else {
+        return .None
+    }
+    const code = from.Byte() else {
+        return .None
+    }
+    out.code = code
+    out.reason = text.Copy(known.reason)
+    .Some(out)
+}

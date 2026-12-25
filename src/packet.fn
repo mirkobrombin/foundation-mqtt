@@ -1,0 +1,289 @@
+package mqtt
+
+import octets
+import std.text
+import stream
+
+// The numbers of the packets.
+enum packetKind {
+    Connected
+    Publish
+    Taken
+    Received
+    Release
+    Complete
+    Subscribe
+    Subscribed
+    Unsubscribe
+    Unsubscribed
+    Pong
+    Disconnect
+    Other
+}
+
+fn packetKindOf(number u64) packetKind {
+    const known = [
+        packetKind.Other, packetKind.Other, packetKind.Connected,
+        packetKind.Publish, packetKind.Taken, packetKind.Received,
+        packetKind.Release, packetKind.Complete, packetKind.Other,
+        packetKind.Subscribed, packetKind.Other, packetKind.Unsubscribed,
+        packetKind.Other, packetKind.Pong, packetKind.Disconnect,
+        packetKind.Other
+    ]
+    known[usize.From(number % 16)]
+}
+
+// A packet from the server.
+struct packet {
+    kind packetKind
+    flags u64
+    body octets.Octets
+}
+
+// What stands at the start of the bytes that have come.
+enum got {
+    Packet(packet packet)
+    // There are not enough bytes.
+    Nothing
+    TooLarge
+    Wrong
+}
+
+fn takePacket(&line stream.Stream, largest u64) got {
+    var size u64 = 0
+    var factor u64 = 1
+    var at usize = 1
+    while true {
+        if line.Len() <= at return .Nothing
+        const byte = line.At(at)
+        size += (byte % 128) * factor
+        at += 1
+        if byte < 128 break
+        if at > 4 return .Wrong
+        factor *= 128
+    }
+    if size > largest return .TooLarge
+    const whole = usize.From(size)
+    if line.Len() < at + whole return .Nothing
+    const first = line.At(0)
+    line.Skip(at)
+    const body = line.Take(whole)
+    const kind = packetKindOf(first / 16)
+    .Packet(packet = packet { kind = kind flags = first % 16 body = body })
+}
+
+fn addSize(&out octets.Octets, size u64) void {
+    var rest = size
+    while rest >= 128 {
+        out.Push(rest % 128 + 128)
+        rest = rest / 128
+    }
+    out.Push(rest)
+}
+
+fn put(&out octets.Octets, first u64, body octets.Octets) void {
+    out.Push(first)
+    addSize(&out, u64.From(body.Len()))
+    out.Add(body)
+}
+
+fn addText(&out octets.Octets, words String) void {
+    out.PushBig(text.ByteLen(words), 2)
+    out.AddText(words)
+}
+
+fn addData(&out octets.Octets, data octets.Octets) void {
+    out.PushBig(u64.From(data.Len()), 2)
+    out.Add(data)
+}
+
+// Adds what goes along with a message in MQTT 5.
+fn addDetails(&out octets.Octets, message Message) void {
+    var all = octets.New()
+    if message.Expires > 0 {
+        all.Push(2)
+        all.PushBig(message.Expires, 4)
+    }
+    if message.Type != "" {
+        all.Push(3)
+        addText(&all, message.Type)
+    }
+    if message.ReplyTo != "" {
+        all.Push(8)
+        addText(&all, message.ReplyTo)
+    }
+    if message.Key.Len() > 0 {
+        all.Push(9)
+        addData(&all, message.Key)
+    }
+    message.Pairs.Each(fn(at usize, one Pair) void capture(&all) {
+        all.Push(38)
+        addText(&all, one.Name)
+        addText(&all, one.Value)
+    })
+    addSize(&out, u64.From(all.Len()))
+    out.Add(all)
+}
+
+fn messageFlags(message Message) u64 {
+    var out = qualityNumber(message.Quality) * 2
+    if message.IsRetained {
+        out += 1
+    }
+    out
+}
+
+// Makes the packet for a message. The number is left out when the message may
+// be lost.
+fn publishPacket(message Message, id u64, isOld bool) octets.Octets {
+    var body = octets.New()
+    addText(&body, message.Topic)
+    const flags = messageFlags(message)
+    if flags > 1 {
+        body.PushBig(id, 2)
+    }
+    if !isOld {
+        addDetails(&body, message)
+    }
+    body.Add(message.Data)
+    var out = octets.New()
+    put(&out, 48 + flags, body)
+    out
+}
+
+fn answerPacket(first u64, id u64) octets.Octets {
+    var out = octets.New()
+    out.Push(first)
+    out.Push(2)
+    out.PushBig(id, 2)
+    out
+}
+
+fn emptyPacket(first u64) octets.Octets {
+    var out = octets.New()
+    out.Push(first)
+    out.Push(0)
+    out
+}
+
+fn subscribePacket(
+    filter String,
+    quality Quality,
+    id u64,
+    isOld bool
+) octets.Octets {
+    var body = octets.New()
+    body.PushBig(id, 2)
+    if !isOld {
+        body.Push(0)
+    }
+    addText(&body, filter)
+    body.Push(qualityNumber(quality))
+    var out = octets.New()
+    put(&out, 130, body)
+    out
+}
+
+fn unsubscribePacket(filter String, id u64, isOld bool) octets.Octets {
+    var body = octets.New()
+    body.PushBig(id, 2)
+    if !isOld {
+        body.Push(0)
+    }
+    addText(&body, filter)
+    var out = octets.New()
+    put(&out, 162, body)
+    out
+}
+
+// How many messages may be on their way to this client.
+fn roomOf() u64 {
+    64
+}
+
+fn connectPacket(config Config) octets.Octets {
+    var body = octets.New()
+    addText(&body, "MQTT")
+    body.Push(4 if config.IsOld else 5)
+    var flags u64 = 0
+    if config.User != "" {
+        flags += 128
+    }
+    if config.Password != "" {
+        flags += 64
+    }
+    flags += willFlags(config.Will)
+    const keep = secondsOf(config.Keep.Nanoseconds())
+    if keep == 0 {
+        flags += 2
+    }
+    body.Push(flags)
+    body.PushBig(keepAliveOf(config), 2)
+    if !config.IsOld {
+        addConnectDetails(&body, keep, config.Largest)
+    }
+    addText(&body, config.Client)
+    addWill(&body, config.Will, config.IsOld)
+    if config.User != "" {
+        addText(&body, config.User)
+    }
+    if config.Password != "" {
+        addText(&body, config.Password)
+    }
+    var out = octets.New()
+    put(&out, 16, body)
+    out
+}
+
+fn willFlags(will Option<Message>) u64 {
+    match will {
+        Some(held): {
+            const flags = messageFlags(held)
+            return 4 + (flags / 2) * 8 + (flags % 2) * 32
+        }
+        None: 0
+    }
+}
+
+fn addWill(&body octets.Octets, will Option<Message>, isOld bool) void {
+    match will {
+        Some(held): {
+            if !isOld {
+                addDetails(&body, held)
+            }
+            addText(&body, held.Topic)
+            addData(&body, held.Data)
+        }
+        None: {}
+    }
+}
+
+fn addConnectDetails(&body octets.Octets, keep u64, largest u64) void {
+    var all = octets.New()
+    if keep > 0 {
+        all.Push(17)
+        all.PushBig(keep, 4)
+    }
+    all.Push(33)
+    all.PushBig(roomOf(), 2)
+    all.Push(39)
+    all.PushBig(largest, 4)
+    addSize(&body, u64.From(all.Len()))
+    body.Add(all)
+}
+
+// Turns nanoseconds into whole seconds, but some into at least one.
+fn secondsOf(nanoseconds i64) u64 {
+    if nanoseconds <= 0 return 0
+    const all = octets.Unsigned(nanoseconds)
+    const seconds = (all + 999999999) / 1000000000
+    const most u64 = 4294967295
+    if seconds > most return most
+    seconds
+}
+
+fn keepAliveOf(config Config) u64 {
+    const seconds = secondsOf(config.KeepAlive.Nanoseconds())
+    if seconds > 65535 return 65535
+    seconds
+}

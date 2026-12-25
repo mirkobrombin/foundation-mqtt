@@ -1,0 +1,521 @@
+package mqtt
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// What the client tells its reader.
+enum Event {
+    // Holds a message that belongs to a subscription.
+    Arrived(message Message)
+    // The connection is lost, and the client tries to get it back.
+    Lost(reason String)
+    // The connection is there again, and so are the subscriptions. When the
+    // session was not kept, messages in between are gone.
+    Back(isKept bool)
+    // The server did not give the subscription to this filter back.
+    Dropped(filter String)
+}
+
+// What somebody wants to be done.
+enum wish {
+    Publish(message Message)
+    Subscribe(filter filter)
+    Unsubscribe(name String)
+}
+
+struct filter {
+    name String
+    quality Quality
+}
+
+@concurrent.Transferable()
+struct job {
+    wish wish
+    reply Sender<answer>
+}
+
+struct answer {
+    // Holds the quality that the server grants to a subscription.
+    result Result<u64, Error>
+}
+
+// How far a job has come.
+enum stage {
+    // The packet must wait until there is room again.
+    Waiting
+    // The packet was sent, and no answer has come.
+    Sent
+    // The server has the message and was told that it may pass it on.
+    Released
+}
+
+// A job that waits for an answer of the server.
+@concurrent.Transferable()
+struct flight {
+    id u64
+    kind packetKind
+    packet octets.Octets
+    filter filter
+    stage stage
+    // Holds who waits, or nothing when the client itself does.
+    reply Option<Sender<answer>>
+}
+
+// An answer for somebody who waits.
+@concurrent.Transferable()
+struct due {
+    reply Sender<answer>
+    answer answer
+}
+
+// What the server allows.
+struct limits {
+    window u64
+    quality u64
+    isKeeping bool
+    largest u64
+    // Holds the longest silence in nanoseconds, or 0 for any.
+    keepAlive u64
+}
+
+// All that outlives a connection.
+@concurrent.Transferable()
+struct state {
+    isOld bool
+    limits limits
+    lastId u64
+    flights vec.Vec<flight>
+    // Holds jobs that must wait until others are done.
+    later vec.Vec<job>
+    filters vec.Vec<filter>
+    // Holds the numbers of messages that came and must not come twice.
+    seen vec.Vec<u64>
+    events vec.Vec<Event>
+    // Counts the events that the reader has not taken yet.
+    held usize
+    // Holds news about the connection that found no room.
+    owed Option<Event>
+    // Holds answers to give, and those to give when all is written.
+    ready vec.Vec<due>
+    written vec.Vec<due>
+}
+
+fn newState(isOld bool, limits limits) state {
+    state {
+        isOld = isOld
+        limits = limits
+        lastId = 0
+        flights = vec.New<flight>()
+        later = vec.New<job>()
+        filters = vec.New<filter>()
+        seen = vec.New<u64>()
+        events = vec.New<Event>()
+        held = 0
+        owed = .None
+        ready = vec.New<due>()
+        written = vec.New<due>()
+    }
+}
+
+fn copyFilter(from filter) filter {
+    filter { name = text.Copy(from.name) quality = from.quality }
+}
+
+fn noFilter() filter {
+    filter { name = "" quality = .AtMostOnce }
+}
+
+fn failure($error Error) answer {
+    answer { result = .Err(error) }
+}
+
+fn success(value u64) answer {
+    answer { result = .Ok(value) }
+}
+
+methods state {
+    fn hasRoom(self) bool {
+        self.held + self.events.Len() < usize.From(roomOf())
+    }
+
+    // Tells news about the connection. Two places stay free, so that they
+    // never keep the client from reading.
+    fn tell(&self, $event Event) void {
+        const isFull = self.held + self.events.Len() + 2 >= usize.From(roomOf())
+        if isFull {
+            self.owed = .Some(event)
+            return
+        }
+        self.events.Push($event)
+    }
+
+    fn tellOwed(&self) void {
+        const before = replace self.owed with .None
+        match before {
+            Some(event): self.tell($event)
+            None: {}
+        }
+    }
+
+    fn place(self, id u64) Option<usize> {
+        var out Option<usize> = .None
+        self.flights.Each(fn(at usize, one flight) void capture(&out, id) {
+            if one.id == id {
+                out = .Some(at)
+            }
+        })
+        out
+    }
+
+    fn nextId(&self) u64 {
+        while true {
+            self.lastId = self.lastId % 65535 + 1
+            if self.place(self.lastId).IsNone() return self.lastId
+        }
+        0
+    }
+
+    // Starts a job, or keeps it when too many are on their way.
+    fn start(&self, $job job, &out octets.Octets) void {
+        if u64.From(self.flights.Len()) >= self.limits.window {
+            self.later.Push($job)
+            return
+        }
+        const job { wish reply } = job
+        match wish {
+            Publish(message): self.publish(message, $reply, &out)
+            Subscribe(filter): {
+                const id = self.nextId()
+                const packet = subscribePacket(
+                    filter.name,
+                    filter.quality,
+                    id,
+                    self.isOld
+                )
+                self.launch(id, .Subscribe, $packet, $filter, $reply, &out)
+            }
+            Unsubscribe(name): {
+                const id = self.nextId()
+                const packet = unsubscribePacket(name, id, self.isOld)
+                const filter = filter { name = name quality = .AtMostOnce }
+                self.launch(id, .Unsubscribe, $packet, $filter, $reply, &out)
+            }
+        }
+    }
+
+    fn startLater(&self, &out octets.Octets) void {
+        self.sendWaiting(&out)
+        while u64.From(self.flights.Len()) < self.limits.window {
+            const next = self.later.Remove(0) else {
+                return
+            }
+            self.start($next, &out)
+        }
+    }
+
+    // Tells what the server would not take, or nothing.
+    fn refusal(self, message Message, size usize) String {
+        if qualityNumber(message.Quality) > self.limits.quality {
+            return "the server does not know this quality"
+        }
+        if message.IsRetained && !self.limits.isKeeping {
+            return "the server keeps no messages"
+        }
+        if u64.From(size) > self.limits.largest {
+            return "the message is too large for the server"
+        }
+        ""
+    }
+
+    fn publish(
+        &self,
+        message Message,
+        $reply Sender<answer>,
+        &out octets.Octets
+    ) void {
+        const isFree = message.Quality == .AtMostOnce
+        var id u64 = 0
+        if !isFree {
+            id = self.nextId()
+        }
+        const packet = publishPacket(message, id, self.isOld)
+        const reason = self.refusal(message, packet.Len())
+        if reason != "" {
+            const answer = failure(.Unusable(reason = reason))
+            self.ready.Push(due { reply = reply answer = answer })
+            return
+        }
+        if isFree {
+            out.Add(packet)
+            self.written.Push(due { reply = reply answer = success(0) })
+            return
+        }
+        self.launch(id, .Publish, $packet, noFilter(), $reply, &out)
+    }
+
+    fn launch(
+        &self,
+        id u64,
+        kind packetKind,
+        $packet octets.Octets,
+        $filter filter,
+        $reply Sender<answer>,
+        &out octets.Octets
+    ) void {
+        out.Add(packet)
+        self.flights.Push(flight {
+            id = id
+            kind = kind
+            packet = packet
+            filter = filter
+            stage = .Sent
+            reply = .Some(reply)
+        })
+    }
+
+    // Takes in a packet. Returns why the connection cannot go on, or nothing.
+    fn enter(&self, $packet packet, &out octets.Octets) Option<Error> {
+        const packet { kind flags body } = packet
+        if kind == .Pong return .None
+        if kind == .Publish return self.enterPublish(flags, body, &out)
+        if kind == .Disconnect && !self.isOld return goodbyeOf(body)
+        const hasList = kind == .Subscribed || kind == .Unsubscribed
+        const found = readVerdict(body, self.isOld, hasList) else {
+            return .Some(.Protocol)
+        }
+        self.enterVerdict(kind, found, &out)
+    }
+
+    fn enterPublish(
+        &self,
+        flags u64,
+        body octets.Octets,
+        &out octets.Octets
+    ) Option<Error> {
+        const found = readPublish(flags, body, self.isOld) else {
+            return .Some(.Protocol)
+        }
+        const arrived { message id } = found
+        const quality = qualityNumber(message.Quality)
+        if quality == 1 {
+            out.Add(answerPacket(64, id))
+        }
+        if quality == 2 {
+            out.Add(answerPacket(80, id))
+            if self.hasSeen(id) return .None
+            self.seen.Push(id)
+        }
+        self.events.Push(.Arrived(message = message))
+        .None
+    }
+
+    fn hasSeen(self, id u64) bool {
+        var out = false
+        self.seen.Each(fn(at usize, one u64) void capture(&out, id) {
+            if one == id {
+                out = true
+            }
+        })
+        out
+    }
+
+    fn forgetSeen(&self, id u64) void {
+        var kept = vec.New<u64>()
+        self.seen.Each(fn(at usize, one u64) void capture(&kept, id) {
+            if one != id {
+                kept.Push(one)
+            }
+        })
+        self.seen = kept
+    }
+
+    fn enterVerdict(
+        &self,
+        kind packetKind,
+        verdict verdict,
+        &out octets.Octets
+    ) Option<Error> {
+        if kind == .Release {
+            self.forgetSeen(verdict.id)
+            out.Add(answerPacket(112, verdict.id))
+            return .None
+        }
+        const place = self.place(verdict.id) else {
+            // An answer that came twice does no harm.
+            if kind == .Received {
+                out.Add(answerPacket(98, verdict.id))
+            }
+            return .None
+        }
+        if !self.isFor(place, kind) return .Some(.Protocol)
+        if kind == .Received && verdict.code < 128 {
+            discard self.flights.Edit(place, fn(&one flight) void {
+                one.stage = .Released
+            })
+            out.Add(answerPacket(98, verdict.id))
+            return .None
+        }
+        const done = self.flights.Remove(place) else {
+            return .None
+        }
+        self.finish($done, verdict)
+        .None
+    }
+
+    // Tells whether an answer fits what was asked.
+    fn isFor(self, place usize, kind packetKind) bool {
+        var out = false
+        discard self.flights.Visit(
+            place,
+            fn(one flight) void capture(&out, kind) {
+                out = one.kind == askedBy(kind)
+            }
+        )
+        out
+    }
+
+    fn finish(&self, $flight flight, verdict verdict) void {
+        const flight { id kind packet filter stage reply } = flight
+        const isGood = verdict.code < 128
+        if kind == .Subscribe && isGood {
+            self.forgetFilter(filter.name)
+            self.filters.Push(copyFilter(filter))
+        }
+        if kind == .Unsubscribe && isGood {
+            self.forgetFilter(filter.name)
+        }
+        const sender = reply else {
+            if !isGood {
+                self.forgetFilter(filter.name)
+                self.tell(.Dropped(filter = text.Copy(filter.name)))
+            }
+            return
+        }
+        var answer = success(verdict.code)
+        if !isGood {
+            answer = failure(refused(verdict.code, verdict.reason))
+        }
+        self.ready.Push(due { reply = sender answer = answer })
+    }
+
+    fn forgetFilter(&self, name String) void {
+        var kept = vec.New<filter>()
+        self.filters.Each(
+            fn(at usize, one filter) void capture(&kept, name) {
+                if !text.Equal(one.name, name) {
+                    kept.Push(copyFilter(one))
+                }
+            }
+        )
+        self.filters = kept
+    }
+
+    // Goes on after a lost connection: what has no answer is sent again.
+    fn resume(&self, isKept bool, limits limits, &out octets.Octets) void {
+        self.limits = limits
+        const flights = replace self.flights with vec.New<flight>()
+        if !isKept {
+            self.seen = vec.New<u64>()
+        }
+        var left = flights
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                return
+            }
+            self.sendAgain($next, isKept, &out)
+        }
+        if !isKept {
+            self.subscribeAgain()
+        }
+        self.startLater(&out)
+        self.tell(.Back(isKept = isKept))
+    }
+
+    fn sendAgain(&self, $flight flight, isKept bool, &out octets.Octets) void {
+        if flight.stage == .Released {
+            if isKept {
+                out.Add(answerPacket(98, flight.id))
+                self.flights.Push($flight)
+                return
+            }
+            // The server has the message, but forgot how it came.
+            const verdict = verdict { id = flight.id code = 0 reason = "" }
+            self.finish($flight, verdict)
+            return
+        }
+        var next = flight
+        if isKept && next.kind == .Publish {
+            // Tells that the server may know it already.
+            next.packet.Set(0, next.packet.At(0) | 8)
+        }
+        next.stage = .Waiting
+        self.flights.Push($next)
+    }
+
+    // Sends what waits, as far as the server allows.
+    fn sendWaiting(&self, &out octets.Octets) void {
+        var room = usize.From(self.limits.window)
+        if room > self.flights.Len() {
+            room = self.flights.Len()
+        }
+        // Those that wait stand behind those that were sent.
+        var at usize = 0
+        while at < room {
+            discard self.flights.Edit(at, fn(&one flight) void capture(&out) {
+                if one.stage == .Waiting {
+                    out.Add(one.packet)
+                    one.stage = .Sent
+                }
+            })
+            at += 1
+        }
+    }
+
+    fn subscribeAgain(&self) void {
+        const filters = replace self.filters with vec.New<filter>()
+        var left = filters
+        while !left.IsEmpty() {
+            const filter = left.Remove(0) else {
+                return
+            }
+            const id = self.nextId()
+            const packet = subscribePacket(
+                filter.name,
+                filter.quality,
+                id,
+                self.isOld
+            )
+            self.filters.Push(copyFilter(filter))
+            self.flights.Push(flight {
+                id = id
+                kind = .Subscribe
+                packet = packet
+                filter = filter
+                stage = .Waiting
+                reply = .None
+            })
+        }
+    }
+}
+
+fn askedBy(kind packetKind) packetKind {
+    if kind == .Subscribed return .Subscribe
+    if kind == .Unsubscribed return .Unsubscribe
+    if kind == .Taken || kind == .Received || kind == .Complete {
+        return .Publish
+    }
+    .Other
+}
+
+fn goodbyeOf(body octets.Octets) Option<Error> {
+    var from = octets.Read(body.Copy())
+    const code = from.Byte() else {
+        return .Some(refused(128, ""))
+    }
+    const known = readProperties(&from) else {
+        return .Some(refused(code, ""))
+    }
+    .Some(refused(code, known.reason))
+}
