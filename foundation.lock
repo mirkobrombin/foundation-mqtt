@@ -1,8 +1,8 @@
 format foundation.lock/v1
-root mqtt 0.1.1
+root mqtt 0.1.2
 target linux
 package fakeserver 0.1.1 sha256:2d61199ddc217e5f16325146b7ae3ef12f2ac5fe34f84c05acb0c94779c8a11b registry foundation
-package keeper 0.1.0 sha256:9e86bca8d7a41ae54214dae407bb1d2a31e3d81b402ca8e9fd672b7c2d8693dd registry foundation
+package keeper 0.1.1 sha256:f06d4e5185e059bf5e00aa322e7c020dec1bb788385af6a6cef54da457433c54 registry foundation
 package octets 0.1.2 sha256:6fbd7d2185dda3d364a6ca64c6ab3f44ce1077075bf66ac3a1ce788deb78768f registry foundation
 package stream 0.1.3 sha256:f27ccf241f1a2203a3ed4406191dfc427f589033f63f31b55039e88237126ae4 registry foundation
 package tls 0.1.0 sha256:5dbdf9d5e87083e96e543a604826eb642974df8af881ac3ad29118c5a50aaecb registry foundation

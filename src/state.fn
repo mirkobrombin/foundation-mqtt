@@ -203,6 +203,10 @@ struct state implements keeper.Talk<job, Event, answer, welcome> {
             Room = usize.From(roomOf())
         }
     }
+
+    fn IsBusy(self) bool {
+        !self.flights.IsEmpty()
+    }
 }
 
 

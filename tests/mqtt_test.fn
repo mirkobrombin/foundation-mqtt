@@ -2,6 +2,7 @@ package mqtt
 
 import fakeserver
 import octets
+import std.text
 import std.time
 
 fn started($script fakeserver.Script) fakeserver.Server {
@@ -389,4 +390,29 @@ test "damaged packets" {
     var out = octets.New()
     const packet = packet { kind = .Other flags = 0 body = hex("0001") }
     expect(state.enter($packet, &out).IsNone() && out.IsEmpty())
+}
+
+test "a reader may publish while messages wait" {
+    var script = fakeserver.NewScript()
+    welcome(&script, true, "20020000")
+    var many = octets.New()
+    var count = 0
+    while count < 100 {
+        many.Add(hex("3004" + "000161" + "78"))
+        count += 1
+    }
+    script.Send(many)
+    expectHex(&script, "3206" + "000161" + "0001" + "78")
+    script.Send(hex("40020001"))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(configOf(Port, true))
+    const Client { Handle Events Running } = client
+    expect(endOf(Handle.Publish(message("a", .AtLeastOnce))) == "")
+    const reading = spawn collectSome($Events, 100)
+    const some = $reading.wait()
+    const read { events line } = some
+    expect(text.ByteLen(line) == 500)
+    expect($Done.wait() == "")
+    discard events
+    discard Running
 }
