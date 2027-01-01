@@ -266,7 +266,8 @@ test "what the server does not take" {
     // of more than 20 bytes.
     const limits = "210001" + "2400" + "2500" + "2700000014"
     welcome(&script, false, "200f" + "0000" + "0c" + limits)
-    // It stays until the client leaves. A server that is gone makes the client connect again.
+    // It stays until the client leaves. A server that is gone makes the client
+    // connect again.
     expectHex(&script, "e000")
     const fakeserver.Server { Host Port Done } = started($script)
     const client = opened(configOf(Port, false))
