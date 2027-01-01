@@ -266,18 +266,25 @@ test "what the server does not take" {
     // of more than 20 bytes.
     const limits = "210001" + "2400" + "2500" + "2700000014"
     welcome(&script, false, "200f" + "0000" + "0c" + limits)
+    // It stays until the client leaves. A server that is gone makes the client connect again.
+    expectHex(&script, "e000")
     const fakeserver.Server { Host Port Done } = started($script)
     const client = opened(configOf(Port, false))
-    const quality = endOf(client.Handle.Publish(message("a", .AtLeastOnce)))
+    const Client { Handle Events Running } = client
+    const quality = endOf(Handle.Publish(message("a", .AtLeastOnce)))
     expect(quality == "the server does not know this quality")
     var kept = message("a", .AtMostOnce)
     kept.IsRetained = true
-    const keeping = endOf(client.Handle.Publish(kept))
+    const keeping = endOf(Handle.Publish(kept))
     expect(keeping == "the server keeps no messages")
     const long = message("a/long/topic/that/is", .AtMostOnce)
-    const size = endOf(client.Handle.Publish(long))
+    const size = endOf(Handle.Publish(long))
     expect(size == "the message is too large for the server")
+    leaveHandle($Handle)
+    const closing = Running.Wait()
+    $closing.wait()
     expect($Done.wait() == "")
+    discard Events
 }
 
 test "subscribing" {
